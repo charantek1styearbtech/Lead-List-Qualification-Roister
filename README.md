@@ -1,36 +1,61 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# roister — Lead List Qualification Pipeline
 
-## Getting Started
+A full-stack TypeScript / Next.js application for ICP-driven B2B lead qualification, data cleaning, and campaign export backed by PostgreSQL (Neon).
 
-First, run the development server:
+## Architecture Overview
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
+- **Frontend (`src/app/`)**: Next.js App Router + React + Tailwind CSS with a campaigns dashboard, drag-and-drop CSV & ICP PDF uploader, live 5-stage progress stepper, editable prompt workspace, paginated/filterable results table, processing breakdown summary, and settings view.
+- **API & Pipeline Engine (`src/app/api/`, `src/lib/pipeline.ts`)**:
+  - **CSV Ingestion & Preprocessing**: Client-side streaming parse via `papaparse` uploads rows in byte-bounded chunks (`<= 500` rows and `<= 1.8 MB` per request via `POST /api/campaigns/[id]/leads/batch`) and bulk-inserts them into PostgreSQL using `UNNEST` array inserts. Blank emails, malformed emails, and case-insensitive duplicate emails are filtered immediately using SQL window functions while recording any CSV parse errors in `campaign_parse_errors`.
+  - **ICP Extraction & Prompt Generation (`src/lib/pdf.ts`, `src/lib/llm.ts`)**: Extracts text from the uploaded ICP PDF with `unpdf` and generates editable **Company-Fit** and **Title-Fit** prompts via the configured chat model API (`NVIDIA NIM`, `OpenAI`, `Google Gemini`, `Groq`, `OpenRouter`, or any OpenAI-compatible endpoint).
+  - **Batch Qualification & Post-Fit Checks (`src/lib/cleaning.ts`, `src/lib/pipeline.ts`)**:
+    1. **Company Fit** scores each unique company (`campaign_companies`) once rather than re-scoring duplicate companies per lead.
+    2. **Title Fit** scores each unique job title (`campaign_titles`) only for leads whose company passed Company Fit.
+    3. **Post-Fit Data Checks** remove personal email domains (while preserving the same-domain company exception, e.g. `jamie@gmail.com` at `gmail.com`), validate corporate email-to-website domain matching (including TLD/subdomain/brand variations), and normalize person first names (honorific prefixes, emojis/symbols, multi-word truncation rule) and company names (legal suffixes and extra headlines).
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Handling Large Datasets (10,000–30,000+ Leads)
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+1. **Chunked Upload & `UNNEST` Bulk Writes**: Large CSVs are parsed in the browser and sent in byte-bounded batches (`<= 500` rows / `<= 1.8 MB`) so payloads never exceed serverless body limits. PostgreSQL `UNNEST` inserts and updates thousands of rows per query in milliseconds.
+2. **Company & Title Deduplication**: Leads are grouped by unique company key (`campaign_companies`) and unique normalized title key (`campaign_titles`), reducing LLM calls by 5–10x on typical B2B lists.
+3. **Batched, Bounded-Concurrency LLM Scoring**: Unique companies (chunks of 15) and titles (chunks of 30) are evaluated with structured JSON outputs and bounded concurrency (3 parallel requests), with automatic split-and-retry resilience.
+4. **Resumable Checkpointed Execution**: `POST /api/campaigns/[id]/process-batch` executes one bounded batch per request (well within serverless execution limits) and commits results to PostgreSQL before returning. Campaigns can be **paused/stopped** mid-run and **resumed** or recovered from the last completed batch after any interruption.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Local Setup
 
-## Learn More
+1. **Prerequisites**:
+   - Node.js 20+
+   - A PostgreSQL database (local PostgreSQL or [Neon](https://neon.tech))
+   - An LLM API key (OpenAI, Google Gemini, Groq, or OpenRouter)
 
-To learn more about Next.js, take a look at the following resources:
+2. **Install dependencies**:
+   ```bash
+   cd roister-app
+   npm install
+   ```
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+3. **Configure environment variables**:
+   ```bash
+   cp .env.example .env
+   ```
+   Set `DATABASE_URL` and `LLM_API_KEY` (or `OPENAI_API_KEY` / `GEMINI_API_KEY`) in `.env`. (LLM settings can also be configured/tested at runtime from the **Settings** page in the UI.)
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+   Database tables and indexes are created automatically on first API request.
 
-## Deploy on Vercel
+4. **Run tests & development server**:
+   ```bash
+   npm test
+   npm run dev
+   ```
+   Open [http://localhost:3000](http://localhost:3000).
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+5. **Production build**:
+   ```bash
+   npm run build
+   npm start
+   ```
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## Deployment (Vercel + Neon)
+
+1. Provision a PostgreSQL database on **Neon** and copy the pooled connection string.
+2. Deploy `roister-app` to **Vercel** (set Root Directory to `roister-app` if deploying from a monorepo).
+3. Add `DATABASE_URL`, `LLM_PROVIDER`, `LLM_API_KEY`, and optionally `LLM_MODEL` in Vercel Environment Variables.
